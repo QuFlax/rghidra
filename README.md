@@ -25,6 +25,9 @@ int classify(int param_1)
 
 ## Build
 
+A ready Windows x64 build is on the
+[releases page](https://github.com/QuFlax/rghidra/releases). From source:
+
 ```
 cargo build --release
 ```
@@ -428,7 +431,8 @@ variable, type a global, or edit a struct.
 
 ## Tests
 
-Test sources and prebuilt binaries are in `tests/bin` (`test.c` was built with
+Test sources are in `tests/bin`. The programs built from them are not in the
+repository; many tests need them (`test.c` is built with
 clang and gcc as ELF64, PE64 and PE32 at `-O0` and `-O1`). `test_types.c` has
 structs, an enum and arrays; `test_dwarf_pe32.exe` (MinGW, DWARF) and
 `test_pdb_pe64.exe` with `cl.pdb` (MSVC, PDB) are built from it and check the
@@ -437,3 +441,7 @@ for real; those for GDB remote run only where `C:\MinGW\bin\gdbserver.exe` is
 installed. The decoder was
 cross-checked against `llvm-objdump` on Windows system DLLs. The decompiler was
 run over every function of `kernel32.dll`, `ntdll.dll` and `ucrtbase.dll`.
+
+## License
+
+[Apache License 2.0](LICENSE).
