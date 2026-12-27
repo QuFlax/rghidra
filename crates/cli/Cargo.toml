@@ -1,0 +1,22 @@
+[package]
+name = "rghidra-cli"
+description = "Command-line front end for rghidra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rghidra"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38.1"
+egui_dock = { version = "0.23.0", features = ["serde"] }
+rfd = "0.18.0"
+rghidra-core = { path = "../core" }
+rhai = "1.28.0"
+ron = "0.12.3"
+serde = "1.0.230"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_Kernel", ] }

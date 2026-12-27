@@ -1,0 +1,16 @@
+[package]
+name = "rghidra-core"
+description = "Core reverse-engineering library: loaders, x86 disassembler, p-code, analysis and decompiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rghidra"
+path = "src/lib.rs"
+
+[dependencies]
+cpp_demangle = "0.6.0"
+gimli = "0.34.1"
+msvc-demangler = "0.11.0"
+pdb = "0.8.0"

@@ -1,0 +1,8 @@
+/target
+*.rgproj
+/tests/bin/*.exe
+/tests/bin/*.o
+/tests/bin/*.elf
+/tests/bin/*.obj
+/tests/bin/*.pdb
+/tests/bin/*.ilk

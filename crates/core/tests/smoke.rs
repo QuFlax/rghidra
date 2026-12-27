@@ -1,0 +1,341 @@
+//! End-to-end checks on the sample binaries in tests/bin.
+
+use rghidra::analysis::Analysis;
+use rghidra::decompiler::Decompiler;
+use rghidra::loader::{load_file, LoadOptions};
+use std::path::PathBuf;
+
+fn bin(name: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(name);
+    p.exists().then_some(p)
+}
+
+fn decompile(file: &str, func: &str) -> Option<String> {
+    let path = bin(file)?;
+    let prog = load_file(&path, &LoadOptions::default()).expect("load");
+    let an = Analysis::run(&prog);
+    let f = an.functions.values().find(|f| f.name == func).expect("function exists");
+    let d = Decompiler::new(&prog, &an);
+    Some(d.decompile(f.entry).expect("decompile"))
+}
+
+#[test]
+fn decoder_basics() {
+    let i = rghidra::arch::x86::decode(&[0x48, 0x8b, 0x45, 0xf8], 0x1000, true).unwrap();
+    assert_eq!(i.len, 4);
+    assert_eq!(i.format(&|_| None), "MOV     RAX,qword ptr [RBP + -0x8]");
+    let i = rghidra::arch::x86::decode(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, true).unwrap();
+    assert_eq!(i.mn, "CALL");
+}
+
+#[test]
+fn elf64_functions() {
+    let Some(path) = bin("test_elf64.elf") else { return };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    let an = Analysis::run(&prog);
+    for name in ["fib", "sum_array", "classify", "walk", "check", "hash", "main"] {
+        assert!(an.functions.values().any(|f| f.name == name), "missing {}", name);
+    }
+    let exit = an.functions.values().find(|f| f.name == "exit").unwrap();
+    assert!(exit.no_return);
+}
+
+#[test]
+fn elf64_decompile() {
+    let Some(c) = decompile("test_elf64.elf", "classify") else { return };
+    assert!(c.starts_with("int classify(int param_1)"), "{}", c);
+    assert!(c.contains("if (param_1 <= 5)"), "{}", c);
+    let Some(c) = decompile("test_elf64.elf", "main") else { return };
+    assert!(c.contains("printf(\"fib(10) = %d\\n\","), "{}", c);
+    assert!(c.contains("% 3"), "magic division not recovered:\n{}", c);
+    assert!(c.contains("exit(1);"), "{}", c);
+}
+
+#[test]
+fn elf64_o0_decompile() {
+    let Some(c) = decompile("test_elf64_O0.elf", "sum_array") else { return };
+    assert!(c.contains("while (local_1c < local_14)"), "{}", c);
+    let Some(c) = decompile("test_elf64_O0.elf", "classify") else { return };
+    assert!(c.contains("switch"), "{}", c);
+}
+
+#[test]
+fn pe32_decompile() {
+    let Some(c) = decompile("test_pe32.exe", "_classify") else { return };
+    assert!(c.contains("switch (param_1)"), "{}", c);
+    let Some(c) = decompile("test_pe32.exe", "_main") else { return };
+    assert!(c.contains("_hash(_g_names[param_1 % 3])"), "{}", c);
+}
+
+#[test]
+fn all_functions_decompile() {
+    for file in ["test_elf64.elf", "test_elf64_O0.elf", "test_pe64.exe", "test_pe32.exe", "test_pe32_O0.exe", "test_dwarf_pe32.exe", "test_pdb_pe64.exe"] {
+        let Some(path) = bin(file) else { continue };
+        let prog = load_file(&path, &LoadOptions::default()).unwrap();
+        let an = Analysis::run(&prog);
+        let d = Decompiler::new(&prog, &an);
+        for f in an.functions.values() {
+            d.decompile(f.entry).unwrap_or_else(|e| panic!("{} {}: {}", file, f.name, e));
+        }
+    }
+}
+
+#[test]
+fn decompiled_lines_know_their_instructions() {
+    let Some(path) = bin("test_elf64_O0.elf") else { return };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    let an = Analysis::run(&prog);
+    let d = Decompiler::new(&prog, &an);
+    let mut checked = 0;
+    for f in an.functions.values().filter(|f| !f.blocks.is_empty()) {
+        let Ok(out) = d.decompile_full(f.entry) else { continue };
+        assert_eq!(out.code.lines().count(), out.lines.len(), "{}", f.name);
+        for (line, addrs) in out.code.lines().zip(&out.lines) {
+            let t = line.trim();
+            let statement = t.ends_with(';') && !t.starts_with("/*") && t.contains('=') && !t.contains(" int ") ;
+            if statement && f.name == "main" {
+                eprintln!("{:<50} {:x?}", t, addrs);
+            }
+            if t.starts_with("return ") || t.starts_with("if (") {
+                assert!(!addrs.is_empty(), "{}: line '{}' has no addresses", f.name, t);
+                checked += 1;
+                assert!(addrs.iter().all(|a| f.blocks.values().any(|b| b.insns.contains(a))), "{}: '{}' points outside the function", f.name, t);
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
+fn decompiled(prog: &rghidra::Program, name: &str) -> String {
+    let an = Analysis::run(prog);
+    let d = Decompiler::new(prog, &an);
+    let f = an.functions.values().find(|f| f.name == name).unwrap_or_else(|| panic!("no function {}", name));
+    d.decompile(f.entry).unwrap()
+}
+
+#[test]
+fn dwarf_types_and_prototypes_reach_the_decompiler() {
+    let Some(path) = bin("test_dwarf_pe32.exe") else { panic!("missing test binary") };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    assert!(prog.info.iter().any(|i| i.0 == "DWARF"), "DWARF was not imported");
+    assert!(prog.types.to_c("node").contains("struct node"));
+    let code = decompiled(&prog, "sum_list");
+    assert!(code.contains("int sum_list(node *n)"), "{}", code);
+    assert!(code.contains("->next") && code.contains("->value"), "{}", code);
+    assert!(code.contains("COLOR_GREEN"), "{}", code);
+    let code = decompiled(&prog, "make_node");
+    assert!(code.contains("->name"), "{}", code);
+    assert!(code.contains("_malloc(") || code.contains("malloc("), "{}", code);
+}
+
+#[test]
+fn pdb_types_and_locals_reach_the_decompiler() {
+    let Some(path) = bin("test_pdb_pe64.exe") else { panic!("missing test binary") };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    assert!(prog.info.iter().any(|i| i.0 == "PDB"), "PDB was not imported");
+    let code = decompiled(&prog, "main");
+    assert!(code.contains("int a[8];") && code.contains("a[3]") && code.contains("fill(a,8)"), "{}", code);
+    let code = decompiled(&prog, "make_node");
+    assert!(code.contains("->next") && code.contains("strcpy(&") || code.contains("->name"), "{}", code);
+}
+
+#[test]
+fn library_prototypes_type_untyped_code() {
+    let Some(path) = bin("test_pe64.exe") else { return };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    let p = prog.protos.get("CreateFileW").expect("CreateFileW prototype");
+    assert_eq!(p.params.len(), 7);
+    assert!(prog.protos.get("__imp_printf").map(|p| p.variadic).unwrap_or(false));
+}
+
+#[test]
+fn project_types_round_trip() {
+    use rghidra::project::Project;
+    let Some(path) = bin("test_elf64.elf") else { return };
+    let mut prog = load_file(&path, &LoadOptions::default()).unwrap();
+    let file = std::env::temp_dir().join(format!("rg_{}.rgproj", std::process::id()));
+    let mut p = Project::load(&file).unwrap();
+    p.set_type("pt", "struct pt {\n    int x;\n    int y;\n};");
+    p.set_type("mode", "enum mode { M_A, M_B = 5 };");
+    p.set_data(0x100420, Some("struct pt"));
+    p.set_proto(0x101590, Some("int sum_array(struct pt *items, int count);"));
+    p.set_var(0x101590, "iVar1", "total", "long");
+    p.save().unwrap();
+    let q = Project::load(&file).unwrap();
+    assert_eq!(q.types, p.types);
+    assert_eq!(q.data, p.data);
+    assert_eq!(q.protos, p.protos);
+    assert_eq!(q.vars, p.vars);
+    let warnings = q.apply(&mut prog);
+    assert!(warnings.is_empty(), "{:?}", warnings);
+    assert_eq!(prog.types.size_of(&rghidra::types::Type::Named("pt".into())), 8);
+    assert!(prog.types.enum_of(&rghidra::types::Type::Named("mode".into())).unwrap().iter().any(|v| v.0 == "M_B" && v.1 == 5));
+    let proto = prog.proto_at(0x101590).unwrap();
+    assert_eq!(proto.params[0].0, "items");
+    let an = Analysis::run(&prog);
+    let code = Decompiler::new(&prog, &an).decompile(0x101590).unwrap();
+    assert!(code.contains("sum_array(pt *items,int count)") || code.contains("sum_array(pt *items, int count)"), "{}", code);
+    assert!(code.contains("total"), "{}", code);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn type_declarations_survive_print_and_parse() {
+    let Some(path) = bin("test_dwarf_pe32.exe") else { return };
+    let prog = load_file(&path, &LoadOptions::default()).unwrap();
+    let src = prog.types.to_c("node");
+    let mut db = rghidra::types::TypeDb::new(4, 4);
+    db.parse_decls("typedef enum { COLOR_RED, COLOR_GREEN, COLOR_BLUE } Color;").unwrap();
+    let names = db.parse_decls(&src).unwrap();
+    assert_eq!(names, vec!["node".to_string()]);
+    assert_eq!(db.get("node"), prog.types.get("node"));
+}
+
+#[test]
+fn cpp_classes_come_from_rtti() {
+    for file in ["test_cpp_msvc64.exe", "test_cpp_gcc32.exe"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+        let prog = rghidra::loader::load_file(&path, &Default::default()).unwrap();
+        let class = |n: &str| prog.classes.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("{}: no class {}", file, n));
+        assert_eq!(class("geo::Square").bases, ["geo::Rect"], "{}", file);
+        assert_eq!(class("geo::Rect").bases, ["geo::Shape"], "{}", file);
+        assert_eq!(class("Tagged").bases, ["geo::Square", "Named"], "{}", file);
+        assert_eq!(class("Tagged").vtables.len(), 2, "{}", file);
+        // area, name, grow
+        let rect = &class("geo::Rect").vtables[0];
+        assert_eq!(rect.methods.len(), 3, "{}", file);
+        assert_eq!(prog.symbols.name_at(rect.addr), Some("geo::Rect::vftable"), "{}", file);
+        assert_eq!(prog.symbols.name_at(rect.methods[0]), Some("geo::Rect::vf0"), "{}", file);
+        let an = rghidra::analysis::Analysis::run(&prog);
+        assert!(an.functions.contains_key(&rect.methods[2]), "{}", file);
+    }
+}
+
+#[test]
+fn the_assembler_reads_what_the_disassembler_prints() {
+    use rghidra::arch::x86::{asm, decode};
+    let (mut good, mut unsupported, mut wrong) = (0, std::collections::BTreeMap::new(), Vec::new());
+    for file in ["test_pe64.exe", "test_pe32.exe", "test_pdb_pe64.exe", "test_elf64.elf", "test_cpp_gcc32.exe", "test_cpp_msvc64.exe"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+        let prog = rghidra::loader::load_file(&path, &Default::default()).unwrap();
+        let an = rghidra::analysis::Analysis::run(&prog);
+        let is64 = prog.arch.is_64();
+        for (&a, insn) in &an.insns {
+            let text = insn.format(&|_| None);
+            match asm::assemble(&text, a, is64, &|_| None) {
+                Err(e) => *unsupported.entry(insn.mnemonic()).or_insert_with(|| format!("{}  ({})", text, e)) = format!("{}  ({})", text, e),
+                Ok(bytes) => match decode(&bytes, a, is64) {
+                    Some(again) if again.len as usize == bytes.len() && again.format(&|_| None) == text => good += 1,
+                    other => wrong.push(format!("{} -> {:02x?} -> {:?}", text, bytes, other.map(|i| i.format(&|_| None)))),
+                },
+            }
+        }
+    }
+    eprintln!("{} instructions round-trip; unsupported: {:#?}", good, unsupported);
+    assert!(wrong.is_empty(), "{} wrong, first: {:#?}", wrong.len(), &wrong[..wrong.len().min(25)]);
+    assert!(good > 10_000, "{}", good);
+}
+
+#[test]
+fn assembling_patches() {
+    use rghidra::arch::x86::asm::assemble_all;
+    let names = |n: &str| (n == "target").then_some(0x1010u64);
+    assert_eq!(assemble_all("mov eax, 1; ret", 0x1000, true, &names).unwrap(), [0xb8, 1, 0, 0, 0, 0xc3]);
+    assert_eq!(assemble_all("jmp target", 0x1000, true, &names).unwrap(), [0xeb, 0x0e]);
+    assert_eq!(assemble_all("jne 0x1000", 0x1000, false, &names).unwrap(), [0x75, 0xfe]);
+    assert_eq!(assemble_all("xor rax,rax\nnop", 0, true, &names).unwrap(), [0x48, 0x31, 0xc0, 0x90]);
+    assert_eq!(assemble_all("db 90 90, cc", 0, true, &names).unwrap(), [0x90, 0x90, 0xcc]);
+    assert!(assemble_all("mov [rax], 1", 0, true, &names).is_err(), "size unknown");
+    assert!(assemble_all("mov rax, rbx", 0, false, &names).is_err(), "64-bit in 32-bit code");
+    assert!(assemble_all("frobnicate eax", 0, true, &names).is_err());
+}
+
+#[test]
+fn patches_change_the_program_and_the_saved_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin/test_pdb_pe64.exe");
+    let original = std::fs::read(&path).unwrap();
+    let load = || rghidra::loader::load_file(&path, &Default::default()).unwrap();
+    let mut prog = load();
+    let an = rghidra::analysis::Analysis::run(&prog);
+    let main = an.functions.values().find(|f| f.name == "main").unwrap().entry;
+    // `sub rsp, 0x58` is 4 bytes: a shorter instruction is padded
+    let bytes = rghidra::patch::assemble(&prog, &an, main, "ret").unwrap();
+    assert_eq!(bytes, [0xc3, 0x90, 0x90, 0x90]);
+    let call = rghidra::patch::assemble(&prog, &an, main, "call fill").unwrap();
+    assert_eq!(call[0], 0xe8);
+
+    let mut project = rghidra::project::Project::default();
+    project.set_patch(main, &bytes);
+    assert!(project.apply(&mut prog).is_empty());
+    assert_eq!(prog.memory.read_bytes(main, 4).unwrap(), bytes);
+    let out = rghidra::patch::patched_file(&prog, &original, &project.patches).unwrap();
+    assert_eq!(out.len(), original.len());
+    let off = prog.file_offset(main).unwrap() as usize;
+    assert_eq!(&out[off..off + 4], &bytes[..]);
+    assert_eq!(out.iter().zip(&original).filter(|(a, b)| a != b).count(), 4);
+    let saved = rghidra::loader::load_bytes("patched", &out, &Default::default()).unwrap();
+    assert_eq!(saved.memory.read_bytes(main, 4).unwrap(), bytes);
+
+    // the project file keeps them
+    let file = std::env::temp_dir().join(format!("rg_patch_{}.rgproj", std::process::id()));
+    project.path = Some(file.clone());
+    project.save().unwrap();
+    let mut again = rghidra::project::Project::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(again.patches, project.patches);
+    assert!(again.revert_patch(main + 2));
+    assert!(again.patches.is_empty());
+}
+
+#[test]
+fn every_name_the_listing_prints_can_be_assembled() {
+    for file in ["test_pe64.exe", "test_pdb_pe64.exe", "test_elf64.elf", "test_cpp_msvc64.exe", "test_cpp_gcc32.exe"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+        let prog = rghidra::loader::load_file(&path, &Default::default()).unwrap();
+        let an = rghidra::analysis::Analysis::run(&prog);
+        let mut failed = Vec::new();
+        for (&a, insn) in &an.insns {
+            let plain = insn.format(&|_| None);
+            let named = insn.format(&|t| an.name_for(&prog, t));
+            // only what the assembler takes without names, printed with them
+            if plain == named || rghidra::arch::x86::asm::assemble(&plain, a, prog.arch.is_64(), &|_| None).is_err() {
+                continue;
+            }
+            if let Err(e) = rghidra::patch::assemble(&prog, &an, a, &named) {
+                failed.push(format!("{}: {}", named, e));
+            }
+        }
+        assert!(failed.is_empty(), "{}: {} failed, first: {:#?}", file, failed.len(), &failed[..failed.len().min(10)]);
+    }
+}
+
+#[test]
+fn analyzers_report_what_is_there() {
+    use rghidra::analyzers::{run, Input, Severity};
+    let findings = |file: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+        let raw = std::fs::read(&path).unwrap();
+        let prog = rghidra::loader::load_file(&path, &Default::default()).unwrap();
+        let an = rghidra::analysis::Analysis::run(&prog);
+        let found = run(&Input { prog: &prog, an: &an, raw: &raw }, None);
+        for f in &found {
+            eprintln!("{} {:<9} {:<7} {:?} {}", file, f.analyzer, f.severity.name(), f.addr, f.text);
+        }
+        found
+    };
+    let pe = findings("test_pdb_pe64.exe");
+    let has = |f: &[rghidra::analyzers::Finding], a: &str, t: &str| f.iter().any(|x| x.analyzer == a && x.text.contains(t));
+    assert!(has(&pe, "security", "ASLR: on") && has(&pe, "security", "DEP (NX): on") && has(&pe, "security", "Stack cookies: found"));
+    assert!(has(&pe, "entropy", ".text: entropy"));
+    assert!(!pe.iter().any(|x| x.analyzer == "entropy" && x.severity == Severity::Warning), "a plain program is not packed");
+    let elf = findings("test_elf64.elf");
+    assert!(has(&elf, "security", "PIE") && has(&elf, "security", "NX stack") && has(&elf, "security", "RELRO"));
+    findings("test_cpp_gcc32.exe");
+}
+
+#[test]
+fn entropy_of_uniform_and_constant_data() {
+    let all: Vec<u8> = (0..=255).collect();
+    assert!((rghidra::analyzers::shannon(&all) - 8.0).abs() < 1e-9);
+    assert_eq!(rghidra::analyzers::shannon(&[7; 100]), 0.0);
+}
