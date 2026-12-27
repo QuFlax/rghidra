@@ -11,6 +11,8 @@
 
 mod dataflow;
 pub mod expr;
+mod names;
+pub(crate) use names::globals as global_names;
 pub mod render;
 pub mod structure;
 mod typing;
@@ -2153,6 +2155,25 @@ fn cleanup(ir: &mut FuncIR) {
             }
         }
         for b in ir.blocks.values_mut() {
+            // `t = f(); x = t;` is `x = f();`
+            let mut i = 0;
+            while i + 1 < b.stmts.len() {
+                let moved = match (&b.stmts[i].stmt, &b.stmts[i + 1].stmt) {
+                    (Stmt::Call(Some(Expr::Var(t, ts)), f, a), Stmt::Assign(Expr::Var(x, xs), Expr::Var(v, _)))
+                        if t == v && ts == xs && is_temp(t) && counts.get(t) == Some(&1) && defs.get(t) == Some(&1) =>
+                    {
+                        Some(Stmt::Call(Some(Expr::Var(x.clone(), *xs)), f.clone(), a.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some(call) = moved {
+                    let next = b.stmts.remove(i + 1);
+                    b.stmts[i].stmt = call;
+                    b.stmts[i].addrs.extend(next.addrs);
+                    changed = true;
+                }
+                i += 1;
+            }
             // dead temps
             for s in b.stmts.iter_mut().map(|l| &mut l.stmt) {
                 match s {

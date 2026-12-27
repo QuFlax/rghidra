@@ -313,6 +313,7 @@ impl App {
     fn pane_ui(&mut self, ui: &mut egui::Ui, pane: Pane) {
         let shown_before = self.dock.seen.contains(&pane);
         self.dock.seeing.insert(pane);
+        self.pane_keys(ui, pane);
         match pane {
             Pane::List(t) => self.list_panel(ui, t),
             Pane::Code(t) => {

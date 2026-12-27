@@ -453,6 +453,42 @@ fn replaced_imports_run() {
 /// Edit a decompiled function, compile it back, and run the program.
 #[cfg(windows)]
 #[test]
+fn values_are_named_after_the_calls_that_made_them() {
+    use rghidra::{analysis::Analysis, loader, patch};
+    let dir = std::env::temp_dir().join(format!("rghidra_names_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+#include <windows.h>
+void *keep_lib, *keep_fn;
+__declspec(noinline) void load(void) {
+    HMODULE h = LoadLibraryW(L"shell32.dll");
+    keep_lib = h;
+    if (h) keep_fn = (void *)GetProcAddress(h, "SHGetSpecialFolderPathW");
+}
+int main(void) { load(); return keep_fn == 0; }
+"#;
+    std::fs::write(dir.join("n.c"), source).unwrap();
+    let built = std::process::Command::new("clang").args(["-O1", "-o", "n.exe", "n.c"]).current_dir(&dir).status();
+    if !built.is_ok_and(|s| s.success()) {
+        return; // no clang or no Windows SDK
+    }
+    // without the PDB, so that the globals have no names of their own
+    let _ = std::fs::remove_file(dir.join("n.pdb"));
+    let prog = loader::load_file(&dir.join("n.exe"), &Default::default()).unwrap();
+    let an = Analysis::run(&prog);
+    let all: String = an.functions.keys().filter_map(|a| Decompiler::new(&prog, &an).decompile(*a).ok()).collect();
+    for want in ["g_h_shell32", "g_pfn_SHGetSpecialFolderPathW = GetProcAddress("] {
+        assert!(all.contains(want), "{} is missing from\n{}", want, all);
+    }
+    let a = *an.auto_names.iter().find(|(_, n)| *n == "g_h_shell32").unwrap().0;
+    assert_eq!(patch::resolve_name(&prog, &an, "g_h_shell32"), Some(a));
+    // and the C with these names still compiles
+    let user = an.functions.keys().copied().find(|f| Decompiler::new(&prog, &an).decompile(*f).is_ok_and(|c| c.contains("g_h_shell32 ="))).unwrap();
+    let c = rghidra::recompile::source(&prog, &an, user).unwrap();
+    rghidra::recompile::compile(&prog, &an, user, &c).and_then(|o| o.link(&prog, &an, user)).unwrap_or_else(|e| panic!("{}\n{}", e, c));
+}
+
+#[test]
 fn recompiled_functions_run() {
     use rghidra::{analysis::Analysis, loader, patch, project::Project, recompile};
     let file = "test_pdb_pe64.exe";

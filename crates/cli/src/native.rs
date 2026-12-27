@@ -4,6 +4,7 @@ mod analyzers_ui;
 mod debug_ui;
 mod dock;
 mod edit_ui;
+mod keys;
 mod tools_ui;
 
 use crate::{debugger, Session};
@@ -545,6 +546,12 @@ fn csv(t: &str) -> String {
 
 pub struct App {
     edit: Option<edit_ui::Edit>,
+    /// The panel the arrow keys move in.
+    focus_pane: Option<dock::Pane>,
+    /// The last move came from the keyboard: scroll no more than needed.
+    keyed: bool,
+    /// Scroll position and height of the listing, bytes and decompiler.
+    seen_at: [(f32, f32); 3],
     analyzers: analyzers_ui::AnalyzersState,
     script: tools_ui::ScriptState,
     s: Session,
@@ -1045,6 +1052,9 @@ impl App {
             s,
             script: Default::default(),
             edit: None,
+            focus_pane: None,
+            keyed: false,
+            seen_at: [(0.0, 0.0); 3],
             analyzers: Default::default(),
             dock: dock::Docking::load(),
             filters: Default::default(),
@@ -1111,6 +1121,10 @@ impl App {
     }
 
     fn go(&mut self, a: Addr, push: bool) {
+        // a jump centres its target; only a move by key keeps the view still
+        if push {
+            self.keyed = false;
+        }
         if !self.s.prog.memory.is_mapped(a) {
             self.set_status(format!("{} is not mapped", self.s.prog.format_addr(a)), true);
             return;
@@ -1858,7 +1872,7 @@ impl App {
             self.scroll_listing = false;
             if let Some(sel) = self.sel {
                 if let Some(i) = v.rows.iter().position(|r| matches!(r, Row::Insn { addr, .. } if *addr == sel)) {
-                    let off = (i as f32 * (h + spacing) - ui.available_height() / 2.5).max(0.0);
+                    let off = keys::scroll_for(self.seen_at[0], i as f32 * (h + spacing), h, ui.available_height(), self.keyed);
                     area = area.vertical_scroll_offset(off);
                 }
             }
@@ -1883,7 +1897,9 @@ impl App {
                 $r.context_menu(|ui| insn_menu(ui, $a, &mut act));
             };
         }
-        area.show_rows(ui, h, v.rows.len(), |ui, range| {
+        let mut first = 0;
+        let shown = area.show_rows(ui, h, v.rows.len(), |ui, range| {
+            first = range.start;
             for row in &v.rows[range] {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1984,7 +2000,9 @@ impl App {
                 });
             }
         });
+        self.seen_at[0] = (first as f32 * (h + spacing), shown.inner_rect.height());
         if let Some(a) = select {
+            self.keyed = false;
             let shift = ui.input(|i| i.modifiers.shift);
             self.click_select(a, shift);
         }
@@ -2029,10 +2047,12 @@ impl App {
         if self.scroll_decomp {
             self.scroll_decomp = false;
             if let Some(i) = dline {
-                area = area.vertical_scroll_offset((i as f32 * (h + spacing) - ui.available_height() / 2.5).max(0.0));
+                area = area.vertical_scroll_offset(keys::scroll_for(self.seen_at[2], i as f32 * (h + spacing), h, ui.available_height(), self.keyed));
             }
         }
-        area.show_rows(ui, h, d.lines.len(), |ui, rows| {
+        let mut first = 0;
+        let shown = area.show_rows(ui, h, d.lines.len(), |ui, rows| {
+            first = rows.start;
             for i in rows {
                 let line = &d.lines[i];
                 let addrs = &d.addrs[i];
@@ -2191,6 +2211,10 @@ impl App {
                 });
             }
         });
+        self.seen_at[2] = (first as f32 * (h + spacing), shown.inner_rect.height());
+        if act.is_some() || nav.is_some() {
+            self.keyed = false;
+        }
         if let Some(h) = new_hl {
             self.hl = h;
         }
@@ -2418,12 +2442,14 @@ impl App {
         if self.scroll_hex {
             self.scroll_hex = false;
             let i = ((a - start) / 16) as f32;
-            area = area.vertical_scroll_offset((i * (h + spacing) - ui.available_height() / 2.5).max(0.0));
+            area = area.vertical_scroll_offset(keys::scroll_for(self.seen_at[1], i * (h + spacing), h, ui.available_height(), self.keyed));
         }
         let mem = &self.s.prog.memory;
         let fmt = |x: Addr| self.s.prog.format_addr(x);
         let mut clicked = None;
-        area.show_rows(ui, h, rows, |ui, range| {
+        let mut first = 0;
+        let shown = area.show_rows(ui, h, rows, |ui, range| {
+            first = range.start;
             for r in range {
                 let ra = start + r as u64 * 16;
                 ui.horizontal(|ui| {
@@ -2455,7 +2481,9 @@ impl App {
                 });
             }
         });
+        self.seen_at[1] = (first as f32 * (h + spacing), shown.inner_rect.height());
         if let Some(x) = clicked {
+            self.keyed = false;
             self.select(x);
         }
     }
@@ -3718,6 +3746,15 @@ impl App {
         let Ok(spec) = std::env::var("RG_CLICKS") else { return };
         let f = *frame as usize;
         for (i, c) in spec.split(';').enumerate() {
+            // `k Down` presses a key
+            if let Some(name) = c.trim().strip_prefix("k ") {
+                if f == 8 + i * 6 {
+                    if let Some(key) = Key::from_name(name.trim()) {
+                        raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+                    }
+                }
+                continue;
+            }
             let right = c.trim().starts_with('r');
             let button = if right { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
             let (c, to) = match c.split_once('>') {

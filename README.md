@@ -91,6 +91,12 @@ Its layout:
 * **Linked cursor:** clicking a C line selects and highlights the instructions
   it was built from in the listing and the graph; selecting an instruction
   highlights its C line and scrolls to it.
+* **Arrow keys:** in the panel clicked last. Listing: Up/Down and PageUp/PageDown
+  move by instruction (Shift selects a range). Bytes: arrows move by byte and by
+  row. Decompile: Up/Down move by line, Left/Right step through the names on it.
+* **Names from library calls:** a variable that holds the result of a known
+  call is named after it (`h_shell32`, `pfn_SHGetSpecialFolderPathW`, `hFile`,
+  `pMem`), and a global that keeps it gets a `g_` name in every view.
 * **Context menus** (right-click): in the listing (comment, cross references,
   copy, breakpoint), on labels, function names and operands (go to, rename, edit
   signature, set data type), in the decompiler (rename or retype a variable,
@@ -267,10 +273,14 @@ by `reimport` is shared, so restoring one such import restores all of them.
 
 ## Editing the C and compiling it back
 
-In the **Decompile** panel press **Edit C and compile…**. The editor holds the
+In the **Decompile** panel press **Edit C…**. The editor holds the
 function with the declarations it needs (types, called functions, global
-variables). Change it, press **Compile**, look at the resulting code and choose
-what happens to the bytes:
+variables). Change it, then:
+
+* **Save to file…** compiles, puts the code into the program (over the old
+  function if it fits, else in `.rghook`) and saves it as a new file.
+* **Save C…** saves the text of the editor.
+* **Show bytes** only compiles; then choose what happens to the bytes:
 
 | Choice | Effect |
 |---|---|

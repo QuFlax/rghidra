@@ -18,6 +18,9 @@ pub fn resolve_name(prog: &Program, an: &Analysis, name: &str) -> Option<Addr> {
     if let Some(a) = prog.symbols.lookup(name) {
         return Some(a);
     }
+    if let Some((a, _)) = an.auto_names.iter().find(|(_, n)| *n == name) {
+        return Some(*a);
+    }
     // the listing's generated names (LAB_, DAT_, s_, PTR_...) end in their address
     let a = u64::from_str_radix(name.rsplit_once('_')?.1, 16).ok()?;
     (name.starts_with("FUN_") || an.name_for(prog, a).as_deref() == Some(name)).then_some(a)

@@ -109,6 +109,8 @@ pub struct Analysis {
     pub xrefs_to: BTreeMap<Addr, Vec<Xref>>,
     pub xrefs_from: BTreeMap<Addr, Vec<Xref>>,
     pub strings: BTreeMap<Addr, StringItem>,
+    /// Names given to globals for what the code keeps in them.
+    pub auto_names: BTreeMap<Addr, String>,
     noreturn: BTreeSet<Addr>,
 }
 
@@ -206,6 +208,9 @@ impl Analysis {
         }
         if let Some(s) = self.strings.get(&a) {
             return Some(s.label(prog));
+        }
+        if let Some(n) = self.auto_names.get(&a) {
+            return Some(n.clone());
         }
         if self.xrefs_to.contains_key(&a) {
             if self.insns.contains_key(&a) {
@@ -600,6 +605,7 @@ impl Analysis {
 
         an.compute_xrefs(prog);
         an.strings = strings::find_strings(prog, &an);
+        an.auto_names = crate::decompiler::global_names(prog, &an);
         an
     }
 

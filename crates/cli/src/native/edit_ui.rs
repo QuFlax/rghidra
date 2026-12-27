@@ -14,6 +14,8 @@ pub(super) struct Edit {
 
 enum Todo {
     Compile,
+    SaveFile,
+    SaveC,
     Close,
     Place(bool),
     CopyHex,
@@ -58,7 +60,7 @@ impl App {
         }
         if let Some(Ok(d)) = &self.decomp {
             let entry = d.entry;
-            if ui.button("Edit C and compile…").clicked() {
+            if ui.button("Edit C…").clicked() {
                 self.start_edit(entry);
                 return;
             }
@@ -72,7 +74,13 @@ impl App {
         let room = recompile::room(&self.s.prog, &self.s.an, e.entry);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Editing {}", e.name)).strong());
-            if ui.button("Compile").clicked() {
+            if ui.button("Save to file…").on_hover_text("Compile, put the code into the program and save it as a new file").clicked() {
+                todo = Some(Todo::SaveFile);
+            }
+            if ui.button("Save C…").on_hover_text("Save the text of the editor").clicked() {
+                todo = Some(Todo::SaveC);
+            }
+            if ui.button("Show bytes").on_hover_text("Compile only, then choose what to do with the bytes").clicked() {
                 todo = Some(Todo::Compile);
             }
             if ui.button("Close").clicked() {
@@ -115,6 +123,29 @@ impl App {
         match todo {
             Some(Todo::Close) => return,
             Some(Todo::Compile) => self.build(&mut e),
+            Some(Todo::SaveC) => {
+                if let Some(out) = rfd::FileDialog::new().set_title("Save the C text").set_file_name(format!("{}.c", e.name)).save_file() {
+                    match std::fs::write(&out, &e.text) {
+                        Ok(()) => self.set_status(format!("wrote {}", out.display()), false),
+                        Err(err) => e.error = format!("cannot write {}: {}", out.display(), err),
+                    }
+                }
+            }
+            Some(Todo::SaveFile) => {
+                self.build(&mut e);
+                if let Some((c, _)) = &e.built {
+                    // over the old function where it fits, else in a new section
+                    match self.s.place(c, c.len() as u64 > room) {
+                        Ok(h) => {
+                            self.refresh_after_edit();
+                            self.go(h.cave, true);
+                            self.save_patched();
+                            return;
+                        }
+                        Err(err) => e.error = err,
+                    }
+                }
+            }
             Some(Todo::Place(apart)) => {
                 if let Some((c, _)) = &e.built {
                     match self.s.place(c, apart) {

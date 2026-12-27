@@ -212,7 +212,7 @@ fn prelude(prog: &Program) -> String {
          typedef long long longlong;\ntypedef _Bool bool;\ntypedef unsigned short wchar_t;\ntypedef void code();\n\
          #define true 1\n#define false 0\n#define NULL ((void *)0)\n",
     );
-    for name in ["BYTE", "WORD", "DWORD", "QWORD", "UINT", "INT", "LONG", "ULONG", "BOOL", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "uintptr_t", "intptr_t", "HANDLE", "HMODULE", "HINSTANCE", "HWND", "HKEY", "HDC", "PVOID", "LPVOID", "LPCVOID", "LPSTR", "LPCSTR", "LPWSTR", "LPCWSTR", "LPDWORD", "WPARAM", "LPARAM", "LRESULT", "HRESULT", "SOCKET", "FILE"] {
+    for name in ["BYTE", "WORD", "DWORD", "QWORD", "UINT", "INT", "LONG", "ULONG", "BOOL", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "uintptr_t", "intptr_t", "HANDLE", "HMODULE", "HINSTANCE", "HWND", "HKEY", "HDC", "PVOID", "LPVOID", "LPCVOID", "LPSTR", "LPCSTR", "LPWSTR", "LPCWSTR", "LPDWORD", "WPARAM", "LPARAM", "LRESULT", "HRESULT", "SOCKET", "FILE", "FARPROC", "WCHAR", "ULONG_PTR", "LONG_PTR", "DWORD_PTR", "HMENU", "HICON", "HCURSOR", "HBRUSH", "HGDIOBJ", "HLOCAL", "HGLOBAL", "PSTR", "PWSTR", "PDWORD", "LPBYTE", "PHKEY", "PHANDLE"] {
         if let Some(TypeDef::Alias(t)) = prog.types.get(name) {
             s.push_str(&format!("typedef {};\n", prog.types.declare(t, name)));
         }
@@ -414,7 +414,7 @@ pub fn compile(prog: &Program, an: &Analysis, entry: Addr, source: &str) -> Resu
         let target = if prog.arch.is_64() { "--target=x86_64-pc-windows-msvc" } else { "--target=i686-pc-windows-msvc" };
         let out = std::process::Command::new(clang())
             .current_dir(&dir)
-            .args([target, "-c", "-O1", "-std=gnu17", "-w", "-ffreestanding", "-fno-builtin", "-fno-jump-tables", "-fno-stack-protector", "-mstack-probe-size=1000000", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-o", "function.obj", "function.c"])
+            .args([target, "-c", "-O1", "-std=gnu17", "-w", "-Wno-int-conversion", "-Wno-incompatible-pointer-types", "-ffreestanding", "-fno-builtin", "-fno-jump-tables", "-fno-stack-protector", "-mstack-probe-size=1000000", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-o", "function.obj", "function.c"])
             .output()
             .map_err(|e| format!("cannot run clang ({}): install LLVM or set RG_CLANG", e))?;
         if !out.status.success() {

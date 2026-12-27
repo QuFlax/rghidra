@@ -746,11 +746,35 @@ pub fn render(d: &Decompiler, ir: &FuncIR, tree: &Tree) -> Decompiled {
     collect_node_vars(&tree.nodes, &mut seen);
     let mut map: HashMap<String, String> = HashMap::new();
     let mut n = 0;
+    // temporaries that only ever hold the result of one kind of library call
+    let mut called: HashMap<&str, Option<String>> = HashMap::new();
+    for line in ir.blocks.values().flat_map(|b| &b.stmts) {
+        let (dest, name) = match (super::names::call_into(&line.stmt), &line.stmt) {
+            (Some((dest, f, a)), _) => (dest, super::names::result_name(d.prog, f, a)),
+            (None, super::Stmt::Assign(Expr::Var(dest, _), _)) => (dest.as_str(), None),
+            _ => continue,
+        };
+        let e = called.entry(dest).or_insert_with(|| name.clone());
+        if *e != name {
+            *e = None;
+        }
+    }
+    let renamed_by_user = |v: &str| d.prog.funcs_info.get(&ir.entry).is_some_and(|i| i.vars.contains_key(v));
+    let mut taken: HashMap<String, usize> = HashMap::new();
     for (v, _) in &seen {
         if super::is_temp(v) && !map.contains_key(v) {
             n += 1;
             let prefix = if matches!(inferred.get(v), Some(Type::Ptr(_))) { "pVar" } else { &v[..4] };
-            map.insert(v.clone(), format!("{}{}", prefix, n));
+            let numbered = format!("{}{}", prefix, n);
+            let name = match called.get(v.as_str()).cloned().flatten() {
+                Some(base) if !renamed_by_user(&numbered) => {
+                    let k = taken.entry(base.clone()).or_default();
+                    *k += 1;
+                    if *k == 1 { base } else { format!("{}_{}", base, k) }
+                }
+                _ => numbered,
+            };
+            map.insert(v.clone(), name);
         }
     }
     let mut types: BTreeMap<String, Type> = inferred.into_iter().map(|(k, v)| (map.get(&k).cloned().unwrap_or(k), v)).collect();
@@ -891,7 +915,7 @@ pub fn render(d: &Decompiler, ir: &FuncIR, tree: &Tree) -> Decompiled {
             0
         } else if n.starts_with("param_") {
             1
-        } else if n.contains("Var") {
+        } else if n.contains("Var") || taken.keys().any(|k| n.starts_with(k.as_str())) {
             3
         } else {
             2
