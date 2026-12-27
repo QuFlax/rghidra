@@ -189,6 +189,17 @@ fn register(engine: &mut Engine, host: &Host, changed: &Rc<RefCell<bool>>) {
         let a = address(s, &a)?;
         patch(s, a, &bytes)
     });
+    edit!("hook", |s, a: Dynamic, code: &str| -> Res<i64> {
+        let a = address(s, &a)?;
+        Ok(s.hook(a, code).or_else(|e| fail(e))?.cave as i64)
+    });
+    edit!("redirect", |s, name: &str, code: &str| -> Res<i64> {
+        Ok(s.redirect(name, code).or_else(|e| fail(e))?.cave as i64)
+    });
+    edit!("reimport", |s, name: &str, dll: &str| -> Res<()> {
+        s.reimport(name, dll, None).or_else(|e| fail(e))?;
+        Ok(())
+    });
     edit!("asm", |s, a: Dynamic, code: &str| -> Res<i64> {
         let a = address(s, &a)?;
         let bytes = rghidra::patch::assemble(&s.prog, &s.an, a, code).or_else(|e| fail(e))?;

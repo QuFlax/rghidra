@@ -339,3 +339,165 @@ fn entropy_of_uniform_and_constant_data() {
     assert!((rghidra::analyzers::shannon(&all) - 8.0).abs() < 1e-9);
     assert_eq!(rghidra::analyzers::shannon(&[7; 100]), 0.0);
 }
+
+/// Hook the call of printf to change an argument, save, and run the result.
+#[cfg(windows)]
+#[test]
+fn hooked_programs_run() {
+    use rghidra::{analysis::Analysis, loader, patch, project::Project};
+    for file in ["test_pdb_pe64.exe", "test_pe64.exe", "test_pe32.exe", "test_dwarf_pe32.exe"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+        let original = std::fs::read(&path).unwrap();
+        // test.c built with types copies its own path into 32 bytes, so both
+        // copies are started under a short name
+        let dir = std::env::temp_dir().join(format!("rghidra_hook_{}_{}", std::process::id(), file));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&path, dir.join("a.exe")).unwrap();
+        let run = |name: &str| {
+            let out = std::process::Command::new("cmd").args(["/C", name]).current_dir(&dir).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let prog = loader::load_file(&path, &Default::default()).unwrap();
+        let an = Analysis::run(&prog);
+        // every instruction that can be hooked with a no-op, in a few functions
+        let mut project = Project::default();
+        let mut hooked = 0;
+        for f in an.functions.values().filter(|f| f.thunk.is_none()) {
+            let mut next = f.entry;
+            let addrs: Vec<_> = f.blocks.values().flat_map(|b| b.insns.iter().copied()).collect();
+            for a in addrs {
+                if a < next {
+                    continue;
+                }
+                let Ok(h) = patch::hook(&prog, &an, &project.patches, a, "pushf; nop; popf") else { continue };
+                for (at, bytes) in &h.writes {
+                    project.set_patch(*at, bytes);
+                }
+                next = a + h.replaced as u64;
+                hooked += 1;
+            }
+        }
+        assert!(hooked >= 5, "{}: only {} hooks", file, hooked);
+        let mut patched = loader::load_file(&path, &Default::default()).unwrap();
+        assert!(project.apply(&mut patched).is_empty());
+        let data = patch::patched_file(&patched, &original, &project.patches).unwrap();
+        let out = dir.join("b.exe");
+        std::fs::write(&out, &data).unwrap();
+        let (before, after) = (run(".\\a.exe"), run(".\\b.exe"));
+        // the file also loads again, with the new section
+        let again = loader::load_file(&out, &Default::default()).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!before.1.is_empty(), "{}: the original printed nothing ({:?})", file, before.0);
+        assert_eq!(before, after, "{}: {} hooks", file, hooked);
+        assert!(again.memory.blocks().iter().any(|b| b.name == ".rghook"), "{}", file);
+        println!("{}: {} hooks", file, hooked);
+    }
+}
+
+/// Take imports from another DLL, or replace them with own code, and run.
+#[cfg(windows)]
+#[test]
+fn replaced_imports_run() {
+    use rghidra::{analysis::Analysis, loader, patch, project::Project};
+    let file = "test_pdb_pe64.exe";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+    let original = std::fs::read(&path).unwrap();
+    let dir = std::env::temp_dir().join(format!("rghidra_imp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut project = Project::default();
+    let load = |project: &Project| {
+        let mut p = loader::load_file(&path, &Default::default()).unwrap();
+        assert!(project.apply(&mut p).is_empty());
+        p
+    };
+    let run = |project: &Project| {
+        std::fs::write(dir.join("a.exe"), patch::patched_file(&load(project), &original, &project.patches).unwrap()).unwrap();
+        let out = std::process::Command::new("cmd").args(["/C", ".\\a.exe"]).current_dir(&dir).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let take = |project: &mut Project, h: patch::Hook, label: &str| {
+        for (at, bytes) in h.writes.iter().chain(&h.keep) {
+            project.set_patch(*at, bytes);
+        }
+        project.add_group(label, &h.writes);
+    };
+    // the same functions from other system DLLs; the last one by another name
+    for (name, dll, new) in [("strcpy", "ntdll.dll", None), ("malloc", "msvcrt.dll", None), ("memset", "ntdll.dll", Some("memset"))] {
+        let prog = load(&project);
+        let an = Analysis::run(&prog);
+        let h = patch::reimport(&prog, &an, &project.patches, name, dll, new).unwrap();
+        take(&mut project, h, name);
+        assert_eq!(run(&project), (Some(0), "1 9 1".to_string()), "{} from {}", name, dll);
+    }
+    let again = loader::load_file(&dir.join("a.exe"), &Default::default()).unwrap();
+    let from = |n: &str| again.imports.iter().find(|i| i.name == n).map(|i| i.library.clone()).unwrap();
+    assert_eq!((from("strcpy"), from("malloc")), ("ntdll.dll".into(), "msvcrt.dll".into()));
+    assert_eq!(again.imports.len(), load(&Project::default()).imports.len());
+
+    // own code instead of the function that writes the text: nothing is printed
+    let prog = load(&project);
+    let an = Analysis::run(&prog);
+    let h = patch::redirect_import(&prog, &an, &project.patches, "__stdio_common_vfprintf", "xor eax, eax").unwrap();
+    take(&mut project, h, "silent");
+    assert_eq!(run(&project), (Some(0), String::new()));
+    assert!(project.revert_group("silent"));
+    // and code that goes on to the real function
+    let prog = load(&project);
+    let an = Analysis::run(&prog);
+    let h = patch::redirect_import(&prog, &an, &project.patches, "malloc", "add rcx, 0x40; original").unwrap();
+    take(&mut project, h, "bigger");
+    assert_eq!(run(&project), (Some(0), "1 9 1".to_string()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Edit a decompiled function, compile it back, and run the program.
+#[cfg(windows)]
+#[test]
+fn recompiled_functions_run() {
+    use rghidra::{analysis::Analysis, loader, patch, project::Project, recompile};
+    let file = "test_pdb_pe64.exe";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bin").join(file);
+    let original = std::fs::read(&path).unwrap();
+    let prog = loader::load_file(&path, &Default::default()).unwrap();
+    let an = Analysis::run(&prog);
+    let dir = std::env::temp_dir().join(format!("rghidra_re_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |h: &patch::Hook| {
+        let mut project = Project::default();
+        for (at, bytes) in h.writes.iter().chain(&h.keep) {
+            project.set_patch(*at, bytes);
+        }
+        let mut p = loader::load_file(&path, &Default::default()).unwrap();
+        assert!(project.apply(&mut p).is_empty());
+        std::fs::write(dir.join("a.exe"), patch::patched_file(&p, &original, &project.patches).unwrap()).unwrap();
+        let out = std::process::Command::new("cmd").args(["/C", ".\\a.exe"]).current_dir(&dir).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let entry = |name: &str| an.functions.values().find(|f| f.name == name).unwrap().entry;
+    let ok = |text: &str| (Some(0), text.to_string());
+
+    // unchanged output of the decompiler compiles and behaves the same
+    for name in ["sum_list", "fill", "make_node", "main"] {
+        let source = recompile::source(&prog, &an, entry(name)).unwrap();
+        let c = recompile::compile(&prog, &an, entry(name), &source).unwrap_or_else(|e| panic!("{}: {}\n{}", name, e, source));
+        let h = recompile::place_apart(&prog, &an, &Default::default(), &c).unwrap();
+        assert_eq!(run(&h), ok("1 9 1"), "{}\n{}", name, source);
+    }
+    // a change shows, in place and apart
+    let source = recompile::source(&prog, &an, entry("fill")).unwrap().replace("+ 3", "+ 5");
+    let c = recompile::compile(&prog, &an, entry("fill"), &source).unwrap();
+    let h = recompile::place_apart(&prog, &an, &Default::default(), &c).unwrap();
+    assert_eq!(run(&h), ok("1 15 1"), "{}", source);
+    if c.len() as u64 <= recompile::room(&prog, &an, entry("fill")) {
+        assert_eq!(run(&recompile::replace_in_place(&prog, &an, &c).unwrap()), ok("1 15 1"));
+    }
+    // a small function written by hand fits where the old one was, with a string of its own
+    let main = "__declspec(dllimport) int puts(const char *s);\nint printf(char *f, ...);\nint main(void)\n{\n  printf(\"new %d\\n\", 42);\n  return 0;\n}\n";
+    let main = main.replace("__declspec(dllimport) int puts(const char *s);\n", "");
+    let c = recompile::compile(&prog, &an, entry("main"), &main).unwrap();
+    assert_eq!(run(&recompile::replace_in_place(&prog, &an, &c).unwrap()), ok("new 42"));
+    // mistakes are reported
+    assert!(recompile::compile(&prog, &an, entry("fill"), "void fill(int *a, int n) { nosuch(); }").err().unwrap().contains("nosuch"));
+    assert!(recompile::compile(&prog, &an, entry("fill"), "void fill( {").err().unwrap().contains("error"));
+    std::fs::remove_dir_all(&dir).ok();
+}

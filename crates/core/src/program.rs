@@ -236,6 +236,10 @@ pub struct Program {
     pub classes: Vec<crate::cpp::Class>,
     /// Where memory comes from in the file: (address, file offset, length).
     pub file_map: Vec<(Addr, u64, u64)>,
+    /// PE: where a new section for the user's own code can go.
+    pub hook_area: Option<Addr>,
+    /// PE: addresses the Windows loader rewrites when it moves the image.
+    pub relocs: std::collections::BTreeSet<Addr>,
 }
 
 impl Program {
@@ -269,6 +273,8 @@ impl Program {
             pdb_hint: None,
             classes: Vec::new(),
             file_map: Vec::new(),
+            hook_area: None,
+            relocs: Default::default(),
         }
     }
 

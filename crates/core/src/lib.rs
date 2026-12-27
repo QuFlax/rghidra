@@ -23,6 +23,7 @@ pub mod debuginfo;
 pub mod values;
 pub mod cpp;
 pub mod patch;
+pub mod recompile;
 pub mod analyzers;
 
 pub use error::{Error, Result};

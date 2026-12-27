@@ -50,7 +50,12 @@ COMMANDS:
     classes [FILTER]             C++ classes, their bases and virtual methods
     asm <ADDR> <CODE>            assemble over instructions ('mov eax, 1; ret')
     patch <ADDR> <HEX>           overwrite bytes
-    unpatch <ADDR>               drop the patch that covers ADDR
+    csource <FUNC>               decompiled C with declarations, to edit
+    compile <FUNC> <FILE.c> [replace|jump|bytes <OUT>]
+    hook <ADDR> <CODE>           jump from ADDR into CODE and back
+    redirect <IMPORT> <CODE>     run CODE instead of an imported function
+    reimport <IMPORT> <DLL> [F]  take an imported function from another DLL
+    unpatch <ADDR|IMPORT>        drop the patch that covers ADDR, or restore IMPORT
     patches                      list the patched bytes
     export <OUT>                 write a patched copy of the file
     script <FILE.rhai> [ARGS]    run a script
@@ -71,6 +76,11 @@ OPTIONS:
 
 ADDR may be a hex address (0x401000 / 401000), a symbol or function name, or 'entry'.
 ";
+
+/// The group of patches that replaced an import, named with or without its DLL.
+fn import_label(name: &str) -> String {
+    format!("import:{}", name.split_once('!').map_or(name, |n| n.1))
+}
 
 struct Session {
     path: PathBuf,
@@ -112,9 +122,52 @@ impl Session {
         Ok(bytes.len())
     }
 
+    /// Send execution at `a` through the user's code and back.
+    fn hook(&mut self, a: Addr, code: &str) -> Result<rghidra::patch::Hook, String> {
+        let hook = rghidra::patch::hook(&self.prog, &self.an, &self.project.patches, a, code)?;
+        self.apply_hook("hook", hook)
+    }
+
+    fn redirect(&mut self, name: &str, code: &str) -> Result<rghidra::patch::Hook, String> {
+        let hook = rghidra::patch::redirect_import(&self.prog, &self.an, &self.project.patches, name, code)?;
+        self.apply_hook(&import_label(name), hook)
+    }
+
+    fn reimport(&mut self, name: &str, dll: &str, new_name: Option<&str>) -> Result<rghidra::patch::Hook, String> {
+        let hook = rghidra::patch::reimport(&self.prog, &self.an, &self.project.patches, name, dll, new_name)?;
+        self.apply_hook(&import_label(name), hook)
+    }
+
+    /// Put compiled code over its function, or apart with a jump to it.
+    fn place(&mut self, c: &rghidra::recompile::Compiled, apart: bool) -> Result<rghidra::patch::Hook, String> {
+        let hook = if apart {
+            rghidra::recompile::place_apart(&self.prog, &self.an, &self.project.patches, c)?
+        } else {
+            rghidra::recompile::replace_in_place(&self.prog, &self.an, c)?
+        };
+        self.apply_hook("code", hook)
+    }
+
+    fn apply_hook(&mut self, label: &str, hook: rghidra::patch::Hook) -> Result<rghidra::patch::Hook, String> {
+        for (at, bytes) in hook.writes.iter().chain(&hook.keep) {
+            self.project.set_patch(*at, bytes);
+        }
+        self.project.add_group(label, &hook.writes);
+        self.commit().map_err(|e| e.0)?;
+        Ok(hook)
+    }
+
     fn unpatch(&mut self, a: Addr) -> Result<(), String> {
         if !self.project.revert_patch(a) {
             return Err(format!("nothing is patched at {}", self.prog.format_addr(a)));
+        }
+        self.commit().map_err(|e| e.0)
+    }
+
+    /// Undo what was done to an import.
+    fn restore_import(&mut self, name: &str) -> Result<(), String> {
+        if !self.project.revert_group(&import_label(name)) {
+            return Err(format!("'{}' has not been replaced", name));
         }
         self.commit().map_err(|e| e.0)
     }
@@ -812,6 +865,61 @@ impl Session {
                     let bytes = rghidra::arch::x86::asm::assemble(&format!("DB {}", args[1..].join(" ")), a, true, &|_| None)?;
                     self.patch_bytes(a, &bytes)?;
                     println!("patched {} byte(s) at {}", bytes.len(), self.prog.format_addr(a));
+                }
+                "csource" => {
+                    let a = self.resolve(arg(0).ok_or("csource <FUNC>")?).ok_or("unknown address")?;
+                    print!("{}", rghidra::recompile::source(&self.prog, &self.an, a)?);
+                }
+                "compile" => {
+                    let usage = "compile <FUNC> <FILE.c> [replace|jump|bytes <OUT>]";
+                    let (func, file) = arg(0).zip(arg(1)).ok_or(usage)?;
+                    let a = self.resolve(func).ok_or("unknown address")?;
+                    let source = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {}", file, e))?;
+                    let c = rghidra::recompile::compile(&self.prog, &self.an, a, &source)?;
+                    let room = rghidra::recompile::room(&self.prog, &self.an, a);
+                    println!("compiled: {} bytes; the function has {}", c.len(), room);
+                    match arg(2) {
+                        Some("replace") => {
+                            self.place(&c, false)?;
+                            println!("written over the function");
+                        }
+                        Some("jump") => {
+                            let h = self.place(&c, true)?;
+                            println!("placed at {}; the function jumps there", self.prog.format_addr(h.cave));
+                        }
+                        Some("bytes") => {
+                            let out = arg(3).ok_or(usage)?;
+                            let bytes = c.link(&self.prog, &self.an, a)?;
+                            std::fs::OpenOptions::new().write(true).create_new(true).open(out).and_then(|mut f| f.write_all(&bytes)).map_err(|e| format!("cannot write {}: {}", out, e))?;
+                            println!("wrote {} bytes, linked for {}, to {}", bytes.len(), self.prog.format_addr(a), out);
+                        }
+                        Some(_) => return Err(usage.to_string().into()),
+                        None => println!("nothing changed; add replace, jump or bytes <OUT>"),
+                    }
+                }
+                "hook" => {
+                    let a = self.resolve(arg(0).ok_or("hook <ADDR> <CODE>")?).ok_or("unknown address")?;
+                    let h = self.hook(a, &args[1..].join(" "))?;
+                    println!("{} now jumps to your code at {} ({} original bytes moved)", self.prog.format_addr(a), self.prog.format_addr(h.cave), h.replaced);
+                    for note in &h.notes {
+                        println!("note: {}", note);
+                    }
+                }
+                "redirect" => {
+                    let name = arg(0).ok_or("redirect <IMPORT> <CODE>")?;
+                    let h = self.redirect(name, &args[1..].join(" "))?;
+                    println!("{} place(s) now call your code at {}", h.replaced, self.prog.format_addr(h.cave));
+                    for note in &h.notes {
+                        println!("note: {}", note);
+                    }
+                }
+                "reimport" => {
+                    let (name, dll) = arg(0).zip(arg(1)).ok_or("reimport <IMPORT> <DLL> [FUNCTION]")?;
+                    self.reimport(name, dll, arg(2))?;
+                    println!("{} now comes from {}", name, dll);
+                }
+                "unpatch" if arg(0).is_some_and(|n| rghidra::patch::find_import(&self.prog, n).is_some()) => {
+                    self.restore_import(arg(0).unwrap_or_default())?;
                 }
                 "unpatch" => {
                     let a = need_addr(self, 0)?;

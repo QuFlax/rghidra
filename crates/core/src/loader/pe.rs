@@ -137,6 +137,14 @@ pub fn load(name: &str, data: &[u8]) -> Result<Program> {
         });
     }
 
+    // Room for one more section: a free header slot, and page-aligned sections.
+    let header = sec_table + nsec * 40;
+    let section_align = r.u32(opt + 32).unwrap_or(0) as u64;
+    if section_align == 0x1000 && header + 40 <= hsize as usize && data[header..header + 40].iter().all(|&b| b == 0) {
+        let virtual_top = secs.iter().map(|s| s.va as u64 + if s.vsize != 0 { s.vsize } else { s.raw_size } as u64).max().unwrap_or(0x1000);
+        p.hook_area = Some(image_base + crate::util::align_up(virtual_top, section_align));
+    }
+
     // Helpers that read through the mapped image (RVA based).
     let rva_u32 = |p: &Program, rva: u64| p.memory.read_u32(image_base + rva).unwrap_or(0);
     let rva_str = |p: &Program, rva: u64| p.memory.read_cstring(image_base + rva, 512).unwrap_or_default();
@@ -210,6 +218,24 @@ pub fn load(name: &str, data: &[u8]) -> Result<Program> {
             let name = named.get(&i).cloned().unwrap_or_else(|| format!("Ordinal_{}", ordinal));
             p.exports.push(Export { name, addr: image_base + frva, ordinal: Some(ordinal) });
         }
+    }
+
+    // Base relocations (directory 5).
+    let (rel_rva, rel_size) = dir(5);
+    let mut at = 0u64;
+    while rel_rva != 0 && at + 8 <= rel_size as u64 {
+        let page = rva_u32(&p, rel_rva as u64 + at) as u64;
+        let size = rva_u32(&p, rel_rva as u64 + at + 4) as u64;
+        if size < 8 || size > rel_size as u64 {
+            break;
+        }
+        for i in 0..(size - 8) / 2 {
+            let e = p.memory.read_u16(image_base + rel_rva as u64 + at + 8 + i * 2).unwrap_or(0) as u64;
+            if e >> 12 != 0 {
+                p.relocs.insert(image_base + page + (e & 0xfff));
+            }
+        }
+        at += size;
     }
 
     // Debug directory (6): the CodeView record names the PDB.

@@ -36,6 +36,8 @@ pub struct Project {
     pub breakpoints: BTreeSet<Addr>,
     /// Changed bytes of the program.
     pub patches: BTreeMap<Addr, u8>,
+    /// Patched bytes that are only reverted together, under a label.
+    pub groups: Vec<(String, BTreeSet<Addr>)>,
     pub dirty: bool,
 }
 
@@ -110,6 +112,19 @@ impl Project {
                     };
                     p.patches.extend(bytes.into_iter().enumerate().map(|(i, b)| (addr + i as u64, b)));
                 }
+                "group" => {
+                    let mut words = rest.split(' ');
+                    let label = words.next().unwrap_or("").to_string();
+                    let mut set = BTreeSet::new();
+                    for w in words {
+                        let range = w.split_once(':').and_then(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, n.parse::<u64>().ok().filter(|&n| n <= 0x10000)?)));
+                        let Some((start, n)) = range else {
+                            return Err(crate::Error(format!("{}:{}: bad group", path.display(), ln + 1)));
+                        };
+                        set.extend(start..start.saturating_add(n));
+                    }
+                    p.groups.push((label, set));
+                }
                 "data" => {
                     p.data.insert(addr, rest.to_string());
                 }
@@ -157,6 +172,17 @@ impl Project {
             let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
             s.push_str(&format!("patch {:08x} {}\n", a, hex));
         }
+        for (label, set) in &self.groups {
+            let mut ranges: Vec<(Addr, u64)> = Vec::new();
+            for &a in set {
+                match ranges.last_mut() {
+                    Some((start, n)) if *start + *n == a => *n += 1,
+                    _ => ranges.push((a, 1)),
+                }
+            }
+            let ranges: Vec<String> = ranges.iter().map(|(a, n)| format!("{:x}:{}", a, n)).collect();
+            s.push_str(&format!("group 00000000 {} {}\n", label, ranges.join(" ")));
+        }
         std::fs::write(path, s)?;
         self.dirty = false;
         Ok(())
@@ -179,8 +205,44 @@ impl Project {
         self.dirty = true;
     }
 
-    /// Drop the patched run that contains `addr`; false if there is none.
+    /// Keep these patches together. Groups that share a byte become one.
+    pub fn add_group(&mut self, label: &str, writes: &[(Addr, Vec<u8>)]) {
+        let mut set: BTreeSet<Addr> = writes.iter().flat_map(|(a, b)| *a..*a + b.len() as u64).collect();
+        let mut labels = vec![label.to_string()];
+        self.groups.retain(|(l, other)| {
+            let apart = other.is_disjoint(&set);
+            if !apart {
+                set.extend(other.iter().copied());
+                labels.extend(l.split(',').map(str::to_string));
+            }
+            apart
+        });
+        labels.sort();
+        labels.dedup();
+        self.groups.push((labels.join(","), set));
+        self.dirty = true;
+    }
+
+    fn drop_group(&mut self, n: usize) {
+        for a in self.groups.remove(n).1 {
+            self.patches.remove(&a);
+        }
+        self.dirty = true;
+    }
+
+    /// Revert the group with this label; false if there is none.
+    pub fn revert_group(&mut self, label: &str) -> bool {
+        let Some(n) = self.groups.iter().position(|g| g.0.split(',').any(|l| l == label)) else { return false };
+        self.drop_group(n);
+        true
+    }
+
+    /// Drop the group or patched run that contains `addr`; false if there is none.
     pub fn revert_patch(&mut self, addr: Addr) -> bool {
+        if let Some(n) = self.groups.iter().position(|g| g.1.contains(&addr)) {
+            self.drop_group(n);
+            return true;
+        }
         let Some((start, bytes)) = self.patch_runs().into_iter().find(|r| addr >= r.0 && addr < r.0 + r.1.len() as u64) else { return false };
         for a in start..start + bytes.len() as u64 {
             self.patches.remove(&a);
@@ -193,6 +255,10 @@ impl Project {
     /// a warning for every entry that no longer parses.
     pub fn apply(&self, prog: &mut Program) -> Vec<String> {
         let mut warnings = Vec::new();
+        let in_area = prog.hook_area.is_some_and(|h| self.patches.range(h..h + crate::patch::HOOK_AREA_SIZE).next().is_some());
+        if in_area {
+            crate::patch::add_hook_area(prog);
+        }
         for (a, bytes) in self.patch_runs() {
             if !prog.memory.write(a, &bytes) {
                 warnings.push(format!("patch {:x}: no initialized bytes there", a));

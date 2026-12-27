@@ -3,6 +3,7 @@
 mod analyzers_ui;
 mod debug_ui;
 mod dock;
+mod edit_ui;
 mod tools_ui;
 
 use crate::{debugger, Session};
@@ -150,6 +151,10 @@ enum Act {
     PatchBytes(Addr),
     Nop(Addr),
     Revert(Addr),
+    Hook(Addr),
+    Redirect(String),
+    Reimport(String),
+    Restore(String),
 }
 
 struct GNode {
@@ -224,6 +229,11 @@ enum DialogKind {
     SetData(Addr),
     Assemble(Addr),
     PatchBytes(Addr),
+    /// Own code to run at an address.
+    Hook(Addr),
+    /// Own code, or another DLL, for an import.
+    Redirect(String),
+    Reimport(String),
     /// A type declaration; `Some` when an existing type is edited.
     EditType(Option<String>),
 }
@@ -534,6 +544,7 @@ fn csv(t: &str) -> String {
 }
 
 pub struct App {
+    edit: Option<edit_ui::Edit>,
     analyzers: analyzers_ui::AnalyzersState,
     script: tools_ui::ScriptState,
     s: Session,
@@ -1033,6 +1044,7 @@ impl App {
         let mut app = App {
             s,
             script: Default::default(),
+            edit: None,
             analyzers: Default::default(),
             dock: dock::Docking::load(),
             filters: Default::default(),
@@ -1341,6 +1353,10 @@ impl App {
             Act::PatchBytes(a) => self.open_patch_bytes(Some(a)),
             Act::Nop(a) => self.nop_out(a),
             Act::Revert(a) => self.revert_patch(a),
+            Act::Hook(a) => self.open_hook(Some(a)),
+            Act::Redirect(name) => self.open_import(DialogKind::Redirect(name)),
+            Act::Reimport(name) => self.open_import(DialogKind::Reimport(name)),
+            Act::Restore(name) => self.restore_import(&name),
             Act::RunTo(a) => self.debug_run_to(a),
             Act::DecompLine(i) => {
                 let first = match &self.decomp {
@@ -1417,6 +1433,12 @@ impl App {
             }
             DialogKind::Assemble(a) => rghidra::patch::assemble(&self.s.prog, &self.s.an, *a, t).map(|_| ()),
             DialogKind::PatchBytes(_) => Self::parse_bytes(t).map(|_| ()),
+            DialogKind::Redirect(name) => rghidra::patch::redirect_import(&self.s.prog, &self.s.an, &self.s.project.patches, name, t).map(|_| ()),
+            DialogKind::Reimport(name) => {
+                let mut words = t.split_whitespace();
+                rghidra::patch::reimport(&self.s.prog, &self.s.an, &self.s.project.patches, name, words.next().unwrap_or(""), words.next()).map(|_| ())
+            }
+            DialogKind::Hook(a) => rghidra::patch::hook(&self.s.prog, &self.s.an, &self.s.project.patches, *a, t).map(|_| ()),
             _ => Ok(()),
         }
     }
@@ -1468,13 +1490,16 @@ impl App {
                 let done = Self::parse_bytes(&text).and_then(|b| self.s.patch_bytes(a, &b).map(|_| b.len()));
                 self.patched(a, done);
             }
+            DialogKind::Hook(a) => self.apply_hook(a, &text),
+            DialogKind::Redirect(name) => self.apply_redirect(&name, &text),
+            DialogKind::Reimport(name) => self.apply_reimport(&name, &text),
             kind => self.submit_simple(Dialog { kind, text: d.text, first: d.first, err: d.err }),
         }
     }
 
     fn submit_simple(&mut self, d: Dialog) {
         match d.kind {
-            DialogKind::RenameVar { .. } | DialogKind::RetypeVar { .. } | DialogKind::EditProto(_) | DialogKind::SetData(_) | DialogKind::EditType(_) | DialogKind::Assemble(_) | DialogKind::PatchBytes(_) => {}
+            DialogKind::RenameVar { .. } | DialogKind::RetypeVar { .. } | DialogKind::EditProto(_) | DialogKind::SetData(_) | DialogKind::EditType(_) | DialogKind::Assemble(_) | DialogKind::PatchBytes(_) | DialogKind::Hook(_) | DialogKind::Redirect(_) | DialogKind::Reimport(_) => {}
             DialogKind::Rename(a) => {
                 let n = d.text.trim().to_string();
                 if n.is_empty() {
@@ -1777,6 +1802,22 @@ impl App {
                         if is_func && ui.button("Edit signature…").clicked() {
                             act = Some(Act::EditProto(it.addr));
                             ui.close();
+                        }
+                        if tab == LeftTab::Imports {
+                            ui.separator();
+                            let full = format!("{}!{}", it.meta, it.name);
+                            if ui.button("Replace with own code…").clicked() {
+                                act = Some(Act::Redirect(it.name.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Take from another DLL…").clicked() {
+                                act = Some(Act::Reimport(if it.meta.is_empty() { it.name.clone() } else { full }));
+                                ui.close();
+                            }
+                            if ui.button("Restore import").clicked() {
+                                act = Some(Act::Restore(it.name.clone()));
+                                ui.close();
+                            }
                         }
                         ui.separator();
                         if ui.button("Copy name").clicked() {
@@ -2427,22 +2468,22 @@ impl App {
                     ui.label(RichText::new(format!("No references to {}.", self.refs.1)).italics().color(C_DIM()));
                 } else {
                     let fmt = |a: Addr| self.s.prog.format_addr(a);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("refs").show(ui, |ui| {
-                        egui::Grid::new("refsgrid").striped(true).num_columns(4).show(ui, |ui| {
-                            for h in ["From", "Type", "Function", "Instruction"] {
-                                ui.label(RichText::new(h).color(C_DIM()));
+                    let width = |f: &dyn Fn(usize) -> usize, head: &str| (0..self.refs.2.len()).map(f).max().unwrap_or(0).max(head.len()) as f32 * 8.0 + 24.0;
+                    let widths = [
+                        width(&|i| fmt(self.refs.2[i].from).len(), "From"),
+                        width(&|i| self.refs.2[i].kind.len(), "Type"),
+                        width(&|i| self.refs.2[i].func.chars().count(), "Function"),
+                        0.0,
+                    ];
+                    egui::ScrollArea::both().auto_shrink([false, false]).id_salt("refs").show(ui, |ui| {
+                        let head: Vec<_> = ["From", "Type", "Function", "Instruction"].iter().zip(widths).map(|(h, w)| (h.to_string(), C_DIM(), w)).collect();
+                        edit_ui::click_row(ui, false, &head);
+                        for (i, r) in self.refs.2.iter().enumerate() {
+                            let cells = [(fmt(r.from), C_LINK(), widths[0]), (r.kind.to_string(), C_TEXT(), widths[1]), (r.func.clone(), C_FN(), widths[2]), (r.text.clone(), C_TEXT(), widths[3])];
+                            if edit_ui::click_row(ui, i % 2 == 1, &cells).clicked() {
+                                nav = Some(r.from);
                             }
-                            ui.end_row();
-                            for r in &self.refs.2 {
-                                if link(ui, &fmt(r.from)).clicked() {
-                                    nav = Some(r.from);
-                                }
-                                ui.label(mono(r.kind, C_TEXT()));
-                                ui.label(mono(&r.func, C_FN()));
-                                ui.label(mono(&r.text, C_TEXT()));
-                                ui.end_row();
-                            }
-                        });
+                        }
                     });
                 }
             }
@@ -2458,23 +2499,17 @@ impl App {
                     ui.label(RichText::new(format!("{} match(es) for {}{}   ·   F3 / Shift+F3 to step", r.total, r.title, more)).color(C_DIM()));
                     let fmt = |a: Addr| self.s.prog.format_addr(a);
                     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("search").show(ui, |ui| {
-                        egui::Grid::new("searchgrid").striped(true).num_columns(3).show(ui, |ui| {
-                            for h in r.cols {
-                                ui.label(RichText::new(h).color(C_DIM()));
+                        let second = r.rows.iter().map(|x| x.1.chars().count()).max().unwrap_or(0).max(r.cols[1].len()) as f32 * 8.0 + 24.0;
+                        let first = r.rows.first().map_or(8, |x| fmt(x.0).len()) as f32 * 8.0 + 48.0;
+                        edit_ui::click_row(ui, false, &[(format!("  {}", r.cols[0]), C_DIM(), first), (r.cols[1].to_string(), C_DIM(), second), (r.cols[2].to_string(), C_DIM(), 0.0)]);
+                        for (i, (a, c1, c2)) in r.rows.iter().enumerate() {
+                            let color = |n: usize| if r.cols[n] == "Function" { C_FN() } else { C_TEXT() };
+                            let mark = if r.pos == Some(i) { ">" } else { " " };
+                            let cells = [(format!("{} {}", mark, fmt(*a)), C_LINK(), first), (c1.clone(), color(1), second), (c2.clone(), color(2), 0.0)];
+                            if edit_ui::click_row(ui, i % 2 == 1, &cells).clicked() {
+                                nav = Some(*a);
                             }
-                            ui.end_row();
-                            for (i, (a, c1, c2)) in r.rows.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(mono(if r.pos == Some(i) { "> " } else { "  " }, C_LABEL()));
-                                    if link(ui, &fmt(*a)).clicked() {
-                                        nav = Some(*a);
-                                    }
-                                });
-                                ui.label(mono(c1, if r.cols[1] == "Function" { C_FN() } else { C_TEXT() }));
-                                ui.label(mono(c2, if r.cols[2] == "Function" { C_FN() } else { C_TEXT() }));
-                                ui.end_row();
-                            }
-                        });
+                        }
                     });
                 }
             },
@@ -2526,9 +2561,12 @@ impl App {
             DialogKind::SetData(a) => ("Set data type".to_string(), format!("C type of the data at {} (empty removes it)", self.s.prog.format_addr(a))),
             DialogKind::Assemble(a) => ("Assemble".to_string(), format!("Instructions for {}, separated by ';' - e.g. mov eax, 1; ret. A shorter result is padded with NOPs.", self.s.prog.format_addr(a))),
             DialogKind::PatchBytes(a) => ("Patch bytes".to_string(), format!("Hex bytes to write at {}", self.s.prog.format_addr(a))),
+            DialogKind::Hook(a) => ("Jump to own code".to_string(), format!("{} will jump to these instructions and back. The overwritten instructions run after them, or at a line 'original'; a line 'replace' drops them. Keep the registers and flags you change (push/pop, pushf/popf).", self.s.prog.format_addr(a))),
+            DialogKind::Redirect(ref name) => (format!("Replace {} with own code", name), "These instructions run instead of the function; 'ret' is added at the end. A line 'original' goes on in the real function, 'call original' calls it.".to_string()),
+            DialogKind::Reimport(ref name) => (format!("Take {} from another DLL", name), "The DLL, e.g. mylib.dll, and the function's name there if it differs. Put the DLL next to the saved program.".to_string()),
             DialogKind::EditType(_) => ("Data type".to_string(), "C declaration: struct / union / enum / typedef. `field @ 0x10;` pins an offset, `} @ 0x40;` sets the size".to_string()),
         };
-        let multiline = matches!(d.kind, DialogKind::EditType(_));
+        let multiline = matches!(d.kind, DialogKind::EditType(_) | DialogKind::Hook(_) | DialogKind::Redirect(_));
         let mut submit = false;
         let mut cancel = false;
         egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
@@ -3588,6 +3626,10 @@ fn insn_menu(ui: &mut egui::Ui, a: Addr, act: &mut Option<Act>) {
     }
     if ui.button("Patch bytes…").clicked() {
         *act = Some(Act::PatchBytes(a));
+        ui.close();
+    }
+    if ui.button("Jump to own code…").clicked() {
+        *act = Some(Act::Hook(a));
         ui.close();
     }
     if ui.button("Replace with NOPs").clicked() {

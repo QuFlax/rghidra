@@ -198,6 +198,105 @@ rghidra prog.exe export prog_patched.exe
 * The debugger runs the file on disk: to debug a patched program, save it and
   open the saved copy.
 
+## Jumping into your own code
+
+`hook` (right-click an instruction, **Jump to own code…**; in scripts
+`hook(addr, code)`) makes the program run your instructions at a chosen place
+and then carry on:
+
+```
+rghidra program.exe hook 1400010bf "mov edx, 7"
+rghidra program.exe export program_patched.exe
+```
+
+The instruction at the address is replaced by a 5-byte `jmp` to your code.
+After your code come the instructions the jump overwrote, adjusted to their new
+place, and a `jmp` back:
+
+```
+1400010bf  JMP  140008000          140008000  MOV  EDX,0x7     ; yours
+                                   140008005  CALL printf      ; moved here
+1400010c4  XOR  EAX,EAX    <-----  14000800a  JMP  1400010c4   ; back
+```
+
+* A line `original` puts the overwritten instructions where you want them; a
+  line `replace` leaves them out.
+* Your code must keep the registers and flags it changes. Before a `call` on
+  x64, keep RSP aligned to 16 and reserve 32 bytes of shadow space.
+* A PE file gets a new 4 KB section, `.rghook`. In other files the code goes
+  into padding between functions, which holds only short pieces.
+* In a 32-bit EXE with relocations, ASLR is switched off so that absolute
+  addresses stay right. Signatures stop being valid, and exceptions cannot
+  unwind through the added code.
+* **Revert patch** (`unpatch`) on the jump or on your code removes both.
+
+## Replacing imports
+
+Make a program use your code instead of a function it imports (right-click in
+the **Imports** list; in scripts `redirect` and `reimport`).
+
+**With your own DLL** (PE files), written in C, C++, Rust or anything else that
+can export a function with the same arguments:
+
+```
+clang -shared -o hook.dll examples/hook_dll.c
+rghidra program.exe reimport strcpy hook.dll my_strcpy
+rghidra program.exe export program_patched.exe
+```
+
+Windows now takes that one function from `hook.dll`; keep the DLL next to the
+program. The other imports stay as they were. Leave the last argument out if
+the function has the same name in your DLL.
+
+**With a few instructions**:
+
+```
+rghidra program.exe redirect IsDebuggerPresent "xor eax, eax"
+rghidra program.exe redirect malloc "add rcx, 0x40; original"
+```
+
+The code replaces the whole function, so it gets the function's arguments; a
+`ret` is added at the end. A line `original` goes on in the real function and
+`call original` calls it (mind the stack alignment). Every `call` and `jmp`
+through the import's pointer and every `mov reg, [pointer]` found by the
+analysis is changed; other uses are reported. Code the analysis did not find,
+and pointers obtained with `GetProcAddress`, still reach the real function.
+
+`rghidra program.exe unpatch NAME` restores an import. The import table rebuilt
+by `reimport` is shared, so restoring one such import restores all of them.
+
+## Editing the C and compiling it back
+
+In the **Decompile** panel press **Edit C and compile…**. The editor holds the
+function with the declarations it needs (types, called functions, global
+variables). Change it, press **Compile**, look at the resulting code and choose
+what happens to the bytes:
+
+| Choice | Effect |
+|---|---|
+| Replace in place | written over the old function, if it is not longer |
+| New section + jump | placed in `.rghook`; the old function jumps there |
+| Copy hex / Save bytes… | nothing is patched |
+
+The same on the command line:
+
+```
+rghidra program.exe csource fill > fill.c
+rghidra program.exe compile fill fill.c            # only compile and report
+rghidra program.exe compile fill fill.c jump       # or: replace, bytes out.bin
+```
+
+* Needs **clang** (LLVM): on `PATH`, in `C:\Program Files\LLVM`, or named by
+  `RG_CLANG`. PE files only, x86 and x86-64.
+* Decompiled code is not always valid C. Compiler errors are shown with their
+  line numbers; fix the lines or declarations they point at.
+* The code can call the program's functions and imports and use its globals.
+  String constants come along; new global or static variables do not.
+* The stack cookie check is left out, and exceptions cannot unwind through the
+  new code.
+* The result behaves like your C, not like the old machine code: if the
+  decompiler got something wrong, so will the program. Test it.
+
 ## Analyzers
 
 **Analysis** menu or the **Analyzers** panel; on the command line `analyze`,
@@ -251,6 +350,8 @@ in the **Script** tab). `examples/overview.rhai` is a short example.
 | `read(a, n)`, `search("48 8b ??")` | bytes; addresses |
 | `rename(a, name)`, `comment(a, text)` | saved in the project |
 | `asm(a, code)`, `patch(a, bytes)`, `save(path)` | patching |
+| `hook(a, code)` | [jump into your own code](#jumping-into-your-own-code); returns its address |
+| `redirect(name, code)`, `reimport(name, dll)` | [replace imports](#replacing-imports) |
 | `analyze()` | `#{analyzer, severity, addr, text}` of the static analyzers |
 | `ARGS` | arguments from the command line |
 
@@ -293,6 +394,7 @@ With no command, rghidra starts an interactive shell (`rghidra> `).
 | `export <OUT>` | Write a patched copy of the file |
 | `script <FILE.rhai> [ARGS]` | Run a script (see [Scripting](#scripting)) |
 | `analyze [NAME]` / `coverage` / `trace` | [Analyzers](#analyzers) |
+| `csource <FUNC>` / `compile <FUNC> <FILE.c>` | [Edit and compile](#editing-the-c-and-compiling-it-back) |
 | `gui` | Graphical code browser (see above) |
 
 An `ADDR` can be a hex address (`0x401000` or `401000`), a symbol or function
@@ -361,6 +463,7 @@ crates/core   (library "rghidra")
   values.rs     typed display of values in a stopped process
   cpp.rs        demangling, RTTI, virtual tables
   analyzers.rs  static analyzers
+  recompile.rs  edited C back into the program
   patch.rs      patches and writing the patched file
                 (arch/x86/asm.rs is the assembler)
   project.rs    persisted user annotations

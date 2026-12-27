@@ -42,6 +42,63 @@ impl App {
         }
     }
 
+    pub(super) fn open_hook(&mut self, a: Option<Addr>) {
+        match a.or(self.sel) {
+            Some(a) => self.dialog = Some(Dialog { kind: DialogKind::Hook(a), text: String::new(), first: true, err: String::new() }),
+            None => self.set_status("select an instruction first", true),
+        }
+    }
+
+    pub(super) fn apply_hook(&mut self, a: Addr, code: &str) {
+        match self.s.hook(a, code) {
+            Ok(h) => {
+                self.refresh_after_edit();
+                self.go(h.cave, true);
+                let notes: String = h.notes.iter().map(|n| format!("; {}", n)).collect();
+                self.set_status(format!("{} jumps here and back; Revert patch on the jump removes both{}", self.s.prog.format_addr(a), notes), false);
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    pub(super) fn open_import(&mut self, kind: DialogKind) {
+        self.dialog = Some(Dialog { kind, text: String::new(), first: true, err: String::new() });
+    }
+
+    pub(super) fn apply_redirect(&mut self, name: &str, code: &str) {
+        match self.s.redirect(name, code) {
+            Ok(h) => {
+                self.refresh_after_edit();
+                self.go(h.cave, true);
+                let notes: String = h.notes.iter().map(|n| format!("; {}", n)).collect();
+                self.set_status(format!("{} place(s) now call this code instead of {}{}", h.replaced, name, notes), false);
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    pub(super) fn apply_reimport(&mut self, name: &str, text: &str) {
+        let mut words = text.split_whitespace();
+        let dll = words.next().unwrap_or("");
+        match self.s.reimport(name, dll, words.next()) {
+            Ok(_) => {
+                self.refresh_after_edit();
+                self.set_status(format!("{} now comes from {} - save the patched binary and put the DLL next to it", name, dll), false);
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    pub(super) fn restore_import(&mut self, name: &str) {
+        match self.s.restore_import(name) {
+            Ok(()) => {
+                self.refresh_after_edit();
+                self.set_status(format!("{} is imported as before", name), false);
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
     pub(super) fn parse_bytes(text: &str) -> Result<Vec<u8>, String> {
         rghidra::arch::x86::asm::assemble(&format!("DB {}", text), 0, true, &|_| None)
     }

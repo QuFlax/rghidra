@@ -334,7 +334,7 @@ impl App {
                 if let Some(Ok(d)) = &self.decomp {
                     ui.label(RichText::new(format!("{}  ·  {:.2} ms", d.name, d.ms)).color(C_DIM()).small());
                 }
-                self.decompiler(ui);
+                self.decompiler_pane(ui);
             }
             Pane::Bottom(t) => self.bottom_body(ui, t),
         }
